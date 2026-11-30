@@ -1,0 +1,35 @@
+{
+  "_comment": "v6 live configuration (MAS-23). Every key overrides an OptionsBuyCriteria default; unknown keys are rejected. Frozen for 40 closed trades from go-live: see HISTORY.md, phase v6 (MAS-21). Do not edit inside the window.",
+
+  "_entries": "MAS-13 trend filter and MAS-14 SPY put gate",
+  "entry_trend_filter": "on",
+  "trend_min_score": 4,
+  "put_market_gate": "on",
+  "put_market_gate_sma": 50,
+
+  "_execution": "MAS-10 limit exits, MAS-11 opening guard. MAS-12 mid_plus entries stay off: no shadow fill test was run.",
+  "exit_order_style": "limit",
+  "exit_limit_steps": 3,
+  "exit_limit_wait_seconds": 30,
+  "stop_limit_wait_seconds": 10,
+  "exit_cross_dte": 2,
+  "open_guard_minutes": 30,
+  "entry_price_style": "ask",
+
+  "_exits": "MAS-17: technical and Greek exits off, logged as shadow exits. Stop loss and time-decay exit unchanged.",
+  "technical_exits_enabled": false,
+  "greek_exits_enabled": false,
+
+  "_risk": "MAS-18 cooldown, MAS-19 exposure caps",
+  "cooldown_days": 3,
+  "cooldown_days_after_stop": 5,
+  "max_open_positions": 5,
+  "max_total_premium_pct": 10.0,
+  "max_same_direction": 4,
+
+  "_scanner": "MAS-27 fallback. MAS-29/30 split scoring is computed and logged but does not trade (decided in MAS-24). MAS-31 earnings filter stays off until its hypothesis test.",
+  "fallback_to_next_candidate": true,
+  "max_order_attempts": 10,
+  "scoring_mode": "legacy",
+  "skip_earnings_within_days": 0
+}

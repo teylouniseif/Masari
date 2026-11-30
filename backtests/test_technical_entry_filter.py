@@ -3,7 +3,7 @@
 import numpy as np
 import pytest
 
-from backtest_technical_entry import (
+from backtests.backtest_technical_entry import (
     TechnicalEntryConfig,
     TechnicalEntryFilter,
     macd_histogram,

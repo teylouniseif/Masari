@@ -137,6 +137,8 @@ class AlpacaDataFetcher:
         self.backoff_cap_seconds = backoff_cap_seconds
         self._rate_limiters: Dict[str, _RateLimiter] = {}
         self._rate_limiter_lock = threading.Lock()
+        # HTTP requests sent per host, retries included (MAS-32 scan metrics).
+        self.request_counts: Dict[str, int] = {}
 
         loaded = self._load_credentials(credentials_file)
         self.credentials = credentials or loaded
@@ -235,8 +237,10 @@ class AlpacaDataFetcher:
         req_headers = headers or self._headers()
         limiter = self._limiter_for(url)
 
+        host = urlsplit(url).netloc
         for attempt in range(self.max_retries + 1):
             limiter.acquire()
+            self.request_counts[host] = self.request_counts.get(host, 0) + 1
 
             try:
                 response = requests.request(
@@ -354,6 +358,65 @@ class AlpacaDataFetcher:
             "volume": daily_bar.get("v", 0),
             "timestamp": latest_trade.get("t"),
         }
+
+    def get_quotes(self, symbols: List[str], chunk_size: int = 100) -> Dict[str, Dict[str, Any]]:
+        """Batched get_quote: one snapshots request per chunk_size symbols (MAS-32)."""
+        out: Dict[str, Dict[str, Any]] = {}
+        for chunk in self._chunked(list(dict.fromkeys(symbols)), chunk_size):
+            data = self._data_request(
+                "GET",
+                "v2/stocks/snapshots",
+                params={"symbols": ",".join(chunk), "feed": self.data_feed},
+            )
+            for symbol, snapshot in (data or {}).items():
+                if not snapshot:
+                    continue
+                latest_trade = snapshot.get("latestTrade") or {}
+                daily_bar = snapshot.get("dailyBar") or {}
+                out[symbol] = {
+                    "symbol": symbol,
+                    "lastTradePrice": latest_trade.get("p", 0.0),
+                    "volume": daily_bar.get("v", 0),
+                    "timestamp": latest_trade.get("t"),
+                }
+        return out
+
+    def get_daily_bars_multi(
+        self, symbols: List[str], start_date: str, chunk_size: int = 100
+    ) -> Dict[str, List[Dict[str, Any]]]:
+        """
+        Batched get_historical_data for daily bars (MAS-32): multi-symbol bar
+        requests, paginated. Same shape and adjustment as the single version.
+        """
+        out: Dict[str, List[Dict[str, Any]]] = {}
+        for chunk in self._chunked(list(dict.fromkeys(symbols)), chunk_size):
+            params: Dict[str, Any] = {
+                "symbols": ",".join(chunk),
+                "timeframe": "1Day",
+                "adjustment": "all",
+                "feed": self.data_feed,
+                "limit": 10000,
+                "start": f"{start_date}T00:00:00Z",
+            }
+            while True:
+                data = self._data_request("GET", "v2/stocks/bars", params=params)
+                for symbol, bars in (data.get("bars") or {}).items():
+                    out.setdefault(symbol, []).extend(
+                        {
+                            "start": bar.get("t"),
+                            "open": bar.get("o", 0.0),
+                            "high": bar.get("h", 0.0),
+                            "low": bar.get("l", 0.0),
+                            "close": bar.get("c", 0.0),
+                            "volume": bar.get("v", 0),
+                        }
+                        for bar in bars
+                    )
+                token = data.get("next_page_token")
+                if not token:
+                    break
+                params = {**params, "page_token": token}
+        return out
 
     def get_historical_data(
         self,
@@ -526,9 +589,26 @@ class AlpacaDataFetcher:
 
         return open_interest
 
-    def get_option_chain(self, symbol: str) -> Dict[str, Any]:
+    def get_option_chain(
+        self,
+        symbol: str,
+        expiration_date_gte: Optional[str] = None,
+        expiration_date_lte: Optional[str] = None,
+        option_type: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Snapshots for an underlying's contracts, with open interest merged in.
+        The optional filters are passed to Alpaca, which cuts most of the
+        pages a scan would otherwise download and throw away (MAS-32).
+        """
         snapshots: Dict[str, Any] = {}
         params: Dict[str, Any] = {"feed": "indicative", "limit": 1000}
+        if expiration_date_gte:
+            params["expiration_date_gte"] = expiration_date_gte
+        if expiration_date_lte:
+            params["expiration_date_lte"] = expiration_date_lte
+        if option_type:
+            params["type"] = option_type
         page_token: Optional[str] = None
 
         while True:
@@ -736,6 +816,25 @@ class AlpacaDataFetcher:
         if after:
             params["after"] = after
         return self._request("GET", "v2/orders", params=params)
+
+    def cancel_order(self, order_id: str) -> bool:
+        """Cancel a working order. False if it was already gone or done."""
+        try:
+            self._request("DELETE", f"v2/orders/{order_id}")
+            return True
+        except HTTPError as exc:
+            if exc.response is not None and exc.response.status_code in (404, 422):
+                return False
+            raise
+
+    def list_open_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        params: Dict[str, Any] = {"status": "open", "limit": 500}
+        if symbol:
+            params["symbols"] = symbol
+        return self._request("GET", "v2/orders", params=params) or []
+
+    def get_clock(self) -> Dict[str, Any]:
+        return self._request("GET", "v2/clock")
 
     def is_market_open(self) -> bool:
         return bool(self._request("GET", "v2/clock").get("is_open"))

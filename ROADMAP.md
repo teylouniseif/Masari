@@ -21,6 +21,25 @@ Limits of the evidence, which this roadmap is built around:
 
 So everything ships behind a setting that is off by default, runs in shadow mode first, and is then frozen for 40 trades before anything is judged (AGENTS.md section 10).
 
+## Status (2026-11-30)
+
+All 29 tickets shipped in one change and went live together via `config/v6.json`
+(see HISTORY.md, Phase 12), except: **MAS-22 shadow run, skipped by decision**
+(went straight to MAS-23), and **MAS-24 evaluation**, which waits for 40 v6 trades.
+The research spikes (MAS-15, 16, 20, 31, 33) have their tooling in `backtests/`;
+MAS-15 and MAS-31 have results in HISTORY.md, the others need weeks of decision log.
+
+Added after the review of Nov 30:
+
+- **MAS-34** (bug, urgent): host off Nov 18 23:30 to Nov 27 09:54; no scan or monitor
+  for six sessions. Root cause and timeline in HISTORY.md (incident 26).
+- **MAS-35** (story): outage alerting. Dead-man's-switch ping from every monitor run
+  (exit code as the ping suffix), `/fail` on a failed scan, and missed-run detection
+  in the monitor. Needs a healthchecks.io URL in `alerting.json` to page anyone.
+- Backtest fill model calibrated against real fills: −11.8% mean vs the 2% default
+  (`backtests/calibrate_slippage.py`, HISTORY.md incident 27). Dollar figures in this
+  roadmap that come from the 2% model overstate exit-side gains.
+
 ## Timeline
 
 | Phase | When | Tickets | Note |

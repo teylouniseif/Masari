@@ -8,6 +8,7 @@ made on too little data, and that is the main trap here.
 
 Companion docs:
 
+- **`ROADMAP.md`** — the 29 v6 tickets (MAS-5 to MAS-33, Linear team Masari0) and why each exists. All shipped Nov 30; MAS-22 (shadow run) was skipped and MAS-24 (evaluation) waits for 40 trades.
 - **`HISTORY.md`** — the long-form record: every phase of the strategy and why it changed, a 25-entry incident log, the full parameter change log, operational statistics, and the trade-by-trade ledger of all 88 closed trades. Read it before changing a parameter; most of these knobs have been turned before, and several have been turned and reverted.
 - `ALPACA_SANDBOX_STRATEGY.md` — narrower, code-level spec of the live path.
 - `README.md` — repo overview.
@@ -41,13 +42,23 @@ anything running**. Only the Alpaca options-buying path is live.
 | `investment_strategies/alpaca_optionsplay_sandbox.py` | **The executor.** Contract resolution, position sizing, order payloads, duplicate guard, monitor/close loop, broker reconciliation. |
 | `investment_strategies/alpaca_data_fetcher.py` | Alpaca REST client: quotes, bars, option chains/snapshots, account, orders, clock. Also the rate limiter and retry/backoff. |
 | `investment_strategies/stock_screener.py` | S&P 500 universe, scraped from Wikipedia. |
-| `test_alpaca_optionsplay_sandbox_execution.py` | **The entry point** (despite the `test_` name — it is the production CLI). `--submit`, `--monitor`, `--symbols`, `--max-orders`. |
+| `test_alpaca_optionsplay_sandbox_execution.py` | **The entry point** (despite the `test_` name — it is the production CLI). `--submit`, `--monitor`, `--symbols`, `--max-orders`, `--config`. |
+| `config/v6.json` | **The live configuration** (MAS-23). Overrides `OptionsBuyCriteria` defaults; unknown keys are rejected. Its hash is printed on every run and stored on every position. Frozen for the 40-trade v6 window. |
+| `investment_strategies/trend_filter.py` | Trend entry filter and SPY gate helper, shared with the backtests (MAS-13/14). |
+| `investment_strategies/state_store.py` | State-file lock and atomic write (MAS-6). |
+| `investment_strategies/decision_log.py` | `logs/decisions.jsonl` and `logs/exits.jsonl` writers (MAS-9/17). |
+| `investment_strategies/heartbeat.py` | Dead-man's-switch ping and missed-run detection (MAS-35). |
+| `investment_strategies/earnings.py` | Nasdaq earnings calendar with a disk cache (MAS-31; filter off). |
+| `backtests/` | Read-only replays of the account's real trades, the decision-log research tools and the v6 evaluator (§12). |
+| `tests/` | Unit tests with a fake broker, no network: `python -m pytest tests backtests`. |
 | `scripts/run_alpaca_sandbox_hourly.sh` | Cron wrapper: hourly scan + buy. |
 | `scripts/run_alpaca_sandbox_monitor.sh` | Cron wrapper: 15-minute position monitor. |
 | `scripts/claude_rc_watchdog.sh` | Unrelated to trading: keeps a Claude Remote Control session alive. |
 | `alpaca_sandbox_positions.json` | **The state file.** `open_positions` / `closed_positions`, with entry Greeks, regime, breakout level and realized P&L. |
 | `alpaca_credentials.json` | API key/secret (gitignored). Not env vars — the code reads this file. |
-| `logs/alpaca_sandbox_cron.log` | Append-only log of every run since 2026-08-11. ~14 MB. The only record of why a trade was taken. |
+| `logs/alpaca_sandbox_cron.log` | Append-only log of every run since 2026-08-11. ~15 MB. Each scan ends with a `[scan-coverage]` line. |
+| `logs/decisions.jsonl` | From v6: every pooled scan candidate (top contracts per stock, the split pick, the best 21+ DTE contract) and every rejected symbol with its reason. `python -m backtests.decision_report` rebuilds any scan. |
+| `logs/exits.jsonl` | From v6: every exit, deferred exit, shadow exit and detected outage. |
 | `HISTORY.md` | Long-form history: phases, incidents, parameter changes, full trade ledger. |
 
 ---
@@ -69,6 +80,12 @@ python test_alpaca_optionsplay_sandbox_execution.py --submit
 
 # Live paper exit check (what cron runs every 15 minutes)
 python test_alpaca_optionsplay_sandbox_execution.py --monitor --submit
+
+# Cron passes the live config; add it to dry runs to see what v6 would do
+python test_alpaca_optionsplay_sandbox_execution.py --config config/v6.json --symbols AAPL MSFT
+
+# Tests (no network)
+python -m pytest tests backtests
 ```
 
 Rules of engagement:
@@ -76,7 +93,8 @@ Rules of engagement:
 - **Without `--submit` nothing is ever sent to the broker.** Use that for anything exploratory.
 - **With `--submit`, both modes exit immediately when Alpaca's clock says the market is closed.** The scan re-checks after the scan completes, because a 15:00 scan can finish after the close.
 - **The broker is the source of truth, not `alpaca_sandbox_positions.json`.** See §8 for why they disagree.
-- Don't run a full scan concurrently with cron; both write the same state file and the last writer wins (§9, bug #1).
+- A dry run still writes to `logs/decisions.jsonl` unless you pass `--decisions-log ""`. Use `--positions-file` with a copy of the state file when experimenting.
+- The scan and the monitor take an exclusive lock on the state file (`alpaca_sandbox_positions.json.lock`) for every read-modify-write, so concurrent runs no longer clobber each other (fixed in v6). A run that cannot get the lock in 10 minutes fails rather than writing without it.
 
 Cron, as installed:
 
@@ -434,7 +452,13 @@ not have.
 
 ## 9. Known bugs and gaps, in the order worth fixing
 
-These are the ones still open. `HISTORY.md` §3 has the full incident log — 25 entries,
+**Status after v6 (Nov 30):** #1, #2, #3, #5, #6, #8, #9, #10 are fixed (MAS-6, 18,
+19, 7, 8, 26, 8, 26); #4 is mitigated by limit exits and the opening guard (MAS-10/11)
+but a gap still cannot be stopped; #7 waits for MAS-20's evidence. New since: the host
+can go dark unnoticed (MAS-34/35) until a heartbeat URL is configured (§12). The list
+below is kept as it was written on Nov 9.
+
+These were the ones still open. `HISTORY.md` §3 has the full incident log — 25 entries,
 including the 21 already fixed, with dates, evidence and the commit that closed each.
 
 1. **The scan and the monitor overwrite each other's saves.** Both start on the hour. The scan loads the state file at :00 and saves it ~10 minutes later, clobbering anything the monitor wrote in between. The :00 monitor's exit gets resurrected as an open position, then reconciled at :15 — P&L comes out right, nothing is sold twice, but **the exit reason and that run's IV updates are lost**. 10 of 88 closed trades read only "reconciled from fill history", so the exit-rule statistics in §7 are incomplete by construction. Fix: have the scan reload and merge before saving, or put a file lock around both.
@@ -476,7 +500,47 @@ If you are going to change this system, the useful order is:
 
 ---
 
-## 11. Conventions for agents working in this repo
+## 11. Since v6 — read before changing anything
+
+v6 went live on 2026-11-30 with every roadmap ticket at once (`HISTORY.md`, Phase 12).
+**It is frozen for 40 closed trades** under a pre-registered plan (same section):
+no edits to `config/v6.json`, no parameter or rule changes. Bug fixes that change no
+decision are fine; log them in the incident table. Check progress with
+`python -m backtests.evaluate_v6`.
+
+What is not live, on purpose: split scoring (logged beside the legacy score),
+mid-plus entries, the earnings filter, a call gate, 21-day minimum DTE. Each is
+decided at the end of the window (MAS-24), with the research scripts in §12.
+
+## 12. Backtests, research and alerting
+
+All read-only (GET requests only).
+
+| Command | What it does |
+|---|---|
+| `python -m backtests.backtest_combined` | Trend filter + exit rule sets + SPY put gate over the full account history, split out-of-sample / in-sample at 2026-10-19. `--gate-research` adds MAS-15; `--slippage` sets the fill model. |
+| `python -m backtests.backtest_exits --since 2026-10-19` | Exit rule sets replayed on hourly option bars. |
+| `python -m backtests.backtest_technical_entry` | The trend filter against the trades actually taken. |
+| `python -m backtests.calibrate_slippage` | Real exit fills against the hourly bar close the backtests fill at. **Measured −11.8% mean on Nov 30, against a 2% default: quote backtest dollars at `--slippage 0.10` or higher.** |
+| `python -m backtests.earnings_hypothesis` | MAS-31: trades held through earnings vs not. |
+| `python -m backtests.decision_report [--scan ID]` | What a scan ordered and why, from the decision log alone. |
+| `python -m backtests.decision_research range\|dte\|split\|weights` | MAS-16/20/29/33 on the decision log; prices logged candidates from hourly bars under the frozen exits. Needs weeks of log. |
+| `python -m backtests.evaluate_v6` | MAS-24: the v6 window against its pass bar. |
+
+The fill model is the main caveat of every backtest here: exits fill at the hourly
+close minus a fixed slippage, entries at the real fill, and only trades the bot took
+can be replayed. The decision log (from v6) is what will let candidates it did *not*
+take be priced.
+
+**Alerting (MAS-35).** The monitor wrapper pings a dead-man's switch with its exit
+code every run; scan failures ping `/fail`. Nothing is sent until a URL is set:
+create a check at healthchecks.io (period 15 min, grace ~30 min, schedule Mon–Fri
+09:30–16:00 America/New_York), then put `{"heartbeat_url": "https://hc-ping.com/<uuid>"}`
+in `alerting.json` at the repo root (gitignored) or export `MASARI_HEARTBEAT_URL`.
+Independently, every monitor run counts the market-hours runs missed since the last
+one and logs an `[outage]` line when more than one was missed.
+
+## 13. Conventions for agents working in this repo
 
 - **Do not place live orders to test something.** Run without `--submit`, or with `--symbols` on a short list.
 - **Never commit `alpaca_credentials.json`** or any log containing a key. It is gitignored; keep it that way. Logs contain the account number and positions, which is fine, but not keys.

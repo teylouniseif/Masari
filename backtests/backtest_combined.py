@@ -23,10 +23,10 @@ The filter and the exit rules were designed after looking at trades from
 Read-only: GET requests to Alpaca only. Nothing in investment_strategies/ is changed.
 
 Usage:
-  python backtest_combined.py
-  python backtest_combined.py --slippage 0.05
-  python backtest_combined.py --detail
-  python backtest_combined.py --spy-sma 20
+  python -m backtests.backtest_combined
+  python -m backtests.backtest_combined --slippage 0.05
+  python -m backtests.backtest_combined --detail
+  python -m backtests.backtest_combined --spy-sma 20
 """
 
 from __future__ import annotations
@@ -38,8 +38,8 @@ from typing import Dict, List, Optional
 
 import numpy as np
 
-from backtest_exits import RULE_SETS, SimResult, load_option_bars, simulate, with_retries
-from backtest_technical_entry import (
+from backtests.backtest_exits import RULE_SETS, SimResult, load_option_bars, simulate, with_retries
+from backtests.backtest_technical_entry import (
     TechnicalEntryFilter,
     Trade,
     _ts,
@@ -126,6 +126,7 @@ class Row:
     taken: bool
     sims: Dict[str, SimResult]
     spy_down: Optional[bool] = None  # SPY below its SMA on the last close before entry
+    pre_entry: Optional[List[float]] = None  # stock closes the filter saw
 
     @property
     def spy_ok(self) -> bool:
@@ -191,7 +192,8 @@ def monthly(rows: List[Row], rule: str) -> None:
         print(f"  {m:<8} {len(rs):>8} {act:>+11,.0f} {len(taken):>6} {new:>+9,.0f} {skipped:>+12,.0f}")
 
 
-def run(slippage: float, design_start: date, detail: bool, spy_sma: int = 50) -> None:
+def run(slippage: float, design_start: date, detail: bool, spy_sma: int = 50,
+        gate_research: bool = False, export_golden: Optional[str] = None) -> None:
     fetcher = AlpacaDataFetcher()
     trades, orphans, expired = pair_trades(fetcher, load_all_orders(fetcher))
     trades.sort(key=lambda t: t.entry_time)
@@ -222,6 +224,7 @@ def run(slippage: float, design_start: date, detail: bool, spy_sma: int = 50) ->
             sims={n: simulate(t, bars, stock[t.underlying], rules[n], slippage)
                   for n in CANDIDATE_RULES},
             spy_down=spy_below_sma(spy, t.entry_time.date(), spy_sma),
+            pre_entry=pre_entry,
         ))
 
     span = f"{trades[0].entry_time:%Y-%m-%d} to {trades[-1].entry_time:%Y-%m-%d}"
@@ -261,9 +264,58 @@ def run(slippage: float, design_start: date, detail: bool, spy_sma: int = 50) ->
                "rules were designed looking at these)", after)
 
     puts_by_market(rows, spy_sma)
+    if gate_research:
+        market_gate_research(rows, spy)
+    if export_golden:
+        write_golden(rows, spy, spy_sma, export_golden)
 
     best = max(CANDIDATE_RULES, key=lambda n: sum(r.sims[n].pnl for r in rows if r.taken))
     monthly(rows, best)
+
+
+def market_gate_research(rows: List[Row], spy: List[tuple]) -> None:
+    """
+    MAS-15: the put gate at other SMA lengths, and its mirror for calls (calls
+    only while SPY is ABOVE its SMA). Actual P&L and live_now replays, with and
+    without the stock-trend filter. Small samples: read the N column first.
+    """
+    print("\nMARKET GATE RESEARCH (MAS-15)")
+    print(f"  {'Gate':<44} {'N':>4} {'P&L':>9} {'Win %':>6} {'Avg/trade':>9}")
+    print("  " + "-" * 76)
+    for sma in (20, 50, 100):
+        down = {id(r): spy_below_sma(spy, r.trade.entry_time.date(), sma) for r in rows}
+        for side, wants_down in (("put", True), ("call", False)):
+            grp = [r for r in rows if r.trade.option_type == side]
+            known = [r for r in grp if down[id(r)] is not None]
+            passes = [r for r in known if bool(down[id(r)]) == wants_down]
+            blocked = [r for r in known if bool(down[id(r)]) != wants_down]
+            cond = "below" if wants_down else "above"
+            for label, sel in ((f"{side}s, SPY {cond} {sma}d: pass", passes),
+                               (f"{side}s, SPY {cond} {sma}d: blocked", blocked)):
+                print(f"  {label + ' (actual)':<44} "
+                      f"{stats([r.trade.pnl for r in sel if r.trade.pnl is not None])}")
+                print(f"  {label + ' (filter+live_now)':<44} "
+                      f"{stats([r.sims['live_now'].pnl for r in sel if r.taken])}")
+
+
+def write_golden(rows: List[Row], spy: List[tuple], spy_sma: int, path: str) -> None:
+    """
+    Fixture for the live-strategy golden tests (MAS-13, MAS-14): the closes the
+    filter saw for each historical entry, its decision, and the SPY gate state.
+    """
+    import json
+    out = []
+    for r in rows:
+        spy_closes = [c for d, c in spy if d < r.trade.entry_time.date()]
+        out.append({
+            "option_symbol": r.trade.option_symbol, "option_type": r.trade.option_type,
+            "entry_time": r.trade.entry_time.isoformat(), "closes": r.pre_entry,
+            "taken": r.taken, "spy_closes_tail": spy_closes[-spy_sma:],
+            "spy_down": r.spy_down,
+        })
+    with open(path, "w", encoding="utf-8") as handle:
+        json.dump({"spy_sma": spy_sma, "trades": out}, handle)
+    print(f"\nWrote {len(out)} golden cases to {path}")
 
 
 def main() -> None:
@@ -274,8 +326,12 @@ def main() -> None:
     p.add_argument("--detail", action="store_true", help="Print every trade.")
     p.add_argument("--spy-sma", type=int, default=50,
                    help="SMA length for the SPY put gate (default 50).")
+    p.add_argument("--gate-research", action="store_true",
+                   help="MAS-15: put gate at 20/50/100 days and the mirror call gate.")
+    p.add_argument("--export-golden", default=None,
+                   help="Write the golden-test fixture for the live filter and gate.")
     a = p.parse_args()
-    run(a.slippage, a.design_start, a.detail, a.spy_sma)
+    run(a.slippage, a.design_start, a.detail, a.spy_sma, a.gate_research, a.export_golden)
 
 
 if __name__ == "__main__":

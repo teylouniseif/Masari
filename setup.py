@@ -17,7 +17,8 @@ setup(
     ],
     python_requires=">=3.10",
     install_requires=[
-        "binance",
+        # "binance" (the ccxt-based package) was listed next to python-binance;
+        # both install a top-level binance/ package and overwrite each other.
         "alpaca-trade-api",
         "web3",
         "eth-account",
@@ -37,5 +38,7 @@ setup(
         "pre-commit",
         "python-binance",
         "yfinance",
+        # pandas.read_html, used by the S&P 500 scraper (StockScreener).
+        "lxml",
     ],
 )

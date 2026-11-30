@@ -27,8 +27,11 @@ class StockScreener:
             resp.raise_for_status()
             table = pd.read_html(io.StringIO(resp.text))
             sp500_df = table[0]
-            # Clean up tickers that have a '.' (e.g., BRK.B -> BRK-B)
-            sp500_df['Symbol'] = sp500_df['Symbol'].str.replace('.', '-', regex=False)
+            # Wikipedia lists class shares with a dot (BRK.B), which is also
+            # what Alpaca's data and trading APIs want. They used to be
+            # rewritten to BRK-B, which the data API 400s, so they silently
+            # dropped out of every scan (AGENTS.md bug #9, MAS-8).
+            sp500_df['Symbol'] = sp500_df['Symbol'].str.replace('-', '.', regex=False)
             print(f"Successfully fetched {len(sp500_df)} S&P 500 stocks.")
             return sp500_df[['Symbol', 'Security', 'GICS Sector']]
         except Exception as e:

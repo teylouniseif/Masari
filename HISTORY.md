@@ -175,6 +175,93 @@ Three more problems were identified in this window and are **still unfixed**:
 - **No cooldown.** A contract can be stopped out and re-bought the same morning. On Oct 27 a NFLX put stopped out at the open and the scan bought the identical contract back 40 minutes later. On Nov 4 INTC was sold on momentum divergence at 09:45, re-bought at 11:11, sold again at 12:30 on the same signal, and re-bought at 13:10. **The scan scores INTC as a buy while the exit rule says its momentum is gone** — entries and exits are judged by different criteria, and each round trip pays the spread.
 - **Position count grew with no cap.** Seven open at once by Nov 6, each sized to 2% of equity — ~14% exposed, the most ever, which is why Fri Nov 6 cost −$527 with only one trade closing.
 
+### Phase 11 — Nov 9 to Nov 29: v5 keeps bleeding, then the host goes dark
+
+Still v5, unchanged. **20 more trades closed, 1 winner** (FCX put, +$361). Equity
+$42,455 → $37,029 (−$5,426). On Nov 22 Aristide added `backtests-and-roadmap`: three
+read-only backtest scripts over the account's real trades and a 29-ticket roadmap
+(MAS-5 to MAS-33), merged to master on Nov 30.
+
+**The host was off from Nov 18 23:30 to Nov 27 09:54** (incident 26, Linear MAS-34).
+No scan, no monitor, four open positions with no stop protection for six sessions,
+and nothing noticed until a read-only account query on Nov 24. CSCO traded below its
+stop during the outage and had recovered above it by the time the monitor returned.
+The first monitor run back (Nov 27, 10:00) sold NOW and NFLX on momentum divergence;
+the 10:00 scan then overwrote that record (incident 21 again), so both read
+"reconciled from fill history".
+
+The backtests were re-run on Nov 30 and their fill model checked against real fills
+(`backtests/calibrate_slippage.py`). Real sells filled a median 6.5% / mean 11.8%
+below the close of the hourly bar they filled in (14.6% for the 68 fills before
+10:30 ET), against the 2% the backtests assume: on 99 exits the model was **$8,741
+kinder than reality**, nearly all of the "same trades, clean fills" improvement
+(−$13,018 → −$3,419). The trend filter + SPY put gate result survives realistic
+slippage (+$4,426 at 2%, +$2,588 at 10%, +$1,439 at 15% over 28 trades) but rests on
+8 out-of-sample trades, and its 20 in-sample trades go negative above ~5%.
+
+### Phase 12 — Nov 30: v6, the roadmap, live at once
+
+Every ticket in the roadmap shipped in one change, behind settings that default to v5
+behaviour, and `config/v6.json` switched them on together (MAS-23). **The planned
+2–3 week shadow run (MAS-22) was skipped by decision**: the account owner chose to go
+live directly. The cost is that the filter and gate were never observed live before
+they could block a trade; the decision log records every decision they make, so the
+shadow comparison can still be made after the fact.
+
+What v6 changes (ROADMAP.md has the reasoning for each):
+
+| Area | v5 | v6 |
+|---|---|---|
+| Entries | legacy score, RSI mean reversion in ranges | + trend filter (4 of 5 signals with a mandatory 20/50 SMA trend), puts only while SPY < 50-day SMA |
+| Candidate list | top pick only; blocked → no trade that hour | walk down past blocked picks, one candidate per stock, max 10 attempts |
+| Risk | per-underlying duplicate guard only | + cooldown 3 trading days (5 after a stop); caps 5 positions, 10% of equity in premium, 4 in one direction |
+| Exit orders | market | limit ladder mid → bid in 3 steps (30 s/step, 10 s for stops); cross at once ≤ 2 DTE or no bid |
+| Exit timing | any run | first 30 min after the open: stops only, and only via the limit ladder |
+| Exit rules | stop, time, technical, Greek | stop and time only; technical and Greek exits logged as shadow exits |
+| Records | limit price in, monitor read out | broker fills in and out, slippage vs mid both ways; exit reason encoded in the order id |
+| State file | last writer wins | exclusive lock, scan reloads before writing, atomic replace |
+| Logging | cron log only | `logs/decisions.jsonl` (every pooled candidate and every rejection), `logs/exits.jsonl` (exits, deferrals, shadow exits, outages), coverage line per scan |
+| Scan | ~10 min | ~2 min (124 s for 503 symbols on Nov 30): batched quotes/bars, DTE-scoped chains, filters before the chain |
+| Alerting | none | dead-man's switch ping per monitor run (needs a URL, see AGENTS.md), missed-run detection |
+
+Unchanged on purpose: the 50% stop, the 5-DTE time exit, 2% risk per trade, the DTE
+window (7–45; MAS-20 decides 21), the legacy scorer (split scoring is logged beside
+it; MAS-24 decides), and entries at the ask (mid-plus is built, off).
+
+#### The v6 evaluation plan (MAS-21), pre-registered before go-live
+
+- **Window:** the first **40 closed trades** whose record carries the v6 config hash
+  (`7d013bd5160b`). **No parameter, rule or config change inside the window.** A bug
+  fix that changes no decision is allowed and gets an incident-log entry; anything
+  else ends the window early and the trades so far are reported as an incomplete run.
+- **Metrics,** all from broker fills, reported by `python -m backtests.evaluate_v6`:
+  P&L; win rate against the break-even win rate implied by the window's own average
+  win and loss; average win and loss; exit and entry slippage against the mid; entry
+  fill rate; max drawdown of account equity over the window; exits by reason; shadow
+  exits that would have fired.
+- **Pass bar (decided now, not after):** P&L from fills ≥ $0 **and** win rate above
+  break-even. Anything else is a fail. A pass is weak evidence over 40 trades (±$530
+  per trade swing ≈ ±$3,400 over 40), so a pass earns another frozen window, not new
+  parameters.
+- **Open questions, decided only at the end of the window (MAS-24), each with its own
+  evidence:** the 2× profit target, a mirror call gate (MAS-15), 21-day minimum DTE
+  (MAS-20), the range branch (MAS-16), split scoring (MAS-29/30), the earnings filter
+  (MAS-31), re-enabling any shadow exit (MAS-17).
+
+#### Research results recorded at go-live (no live change from any of them)
+
+- **MAS-15, market gates** (`python -m backtests.backtest_combined --gate-research`,
+  112 trades, actual P&L): puts with SPY below its 50-day SMA −$2,591 (18 trades) vs
+  above −$4,431 (24). The 20- and 100-day versions separate less. **The mirror call
+  gate looks stronger than the put gate**: calls bought with SPY *above* its 50-day
+  +$1,385 over 47 trades (32% win), *below* it −$7,381 over 23 (9% win). 23 trades.
+  On Nov 30 SPY was below its 50-day SMA, so v6 started in exactly the regime where
+  calls did worst; the put gate is open.
+- **MAS-31, earnings** (`python -m backtests.earnings_hypothesis`): only 4 of 112
+  trades were held through a report, and they did better than the rest (−$36 vs
+  −$119 average). The hypothesis is not supported; the filter stays off.
+- **Slippage** (above): use `--slippage 0.10` or higher when quoting backtest dollars.
+
 ---
 
 ## 2. Equity curve
@@ -213,7 +300,7 @@ Peak-to-current drawdown: **−21.7%**.
 
 ## 3. Incident log
 
-Each of these was found in production, not in testing. Status is as of 2026-11-09.
+Each of these was found in production, not in testing. Status is as of 2026-11-30 (v6).
 
 | # | Date found | Incident | Cost / evidence | Status |
 |---|---|---|---|---|
@@ -237,11 +324,14 @@ Each of these was found in production, not in testing. Status is as of 2026-11-0
 | 18 | 2026-10-16 | **No market-hours gate.** Orders queued overnight/weekends off stale quotes (KR, CSCO, CVNA, INTC, GLW); the monitor's market sell orders were rejected outside hours. | **1,252 × 422 Unprocessable Entity** over 13 days, peaking at 288 on a Saturday | Fixed `ae9b78f` |
 | 19 | 2026-10-16 | **False IV-crush exit.** `entry_iv` came from the scan: KR scanned 02:09 at IV 0.28, filled 13:32, exited on "IV crush" 13 minutes later. | −$120 | Fixed `ae9b78f` |
 | 20 | 2026-10-16 | **A live position lost its stop.** The 09:30 monitor saw no CVNA position, then read the entry order as filled, and recorded it closed — leaving a real contract with no exits. | Position ran unprotected until repaired by hand | Fixed `ae9b78f` |
-| 21 | 2026-10-26 | **The scan and the monitor overwrite each other's saves.** Both start on the hour; the scan loads state at :00 and saves ~10 min later, clobbering the monitor's writes. The exit is resurrected as open, then reconciled at :15. | P&L survives, **exit reasons do not: 10 of 88 closed trades read only "reconciled from fill history"** | **OPEN** |
-| 22 | 2026-10-27 | **No cooldown after an exit.** Stopped-out contracts get re-bought the same morning; INTC was sold and re-bought three times in one day on contradicting signals. | Pays the spread each round trip | **OPEN** |
-| 23 | 2026-10-29 | **Overnight gaps defeat the 15-minute stop.** NFLX put 2.62 → 1.08 overnight; DOW call 2.40 → 0.68 in two sessions. | **52% of all exits land in the 09:30/09:45 run, totalling −$6,376** | **OPEN** (structural) |
-| 24 | 2026-10-20 | **Local P&L is wrong by design.** Entries recorded at the limit price, exits at the price the monitor last read, not fills. | EL: −$352 local vs −$295 broker; file total −$9,069 vs ≈−$7,400 realized | **OPEN** |
-| 25 | 2026-11-07 | **No portfolio-level risk cap.** `--max-orders 1` caps new positions per scan, not total exposure. | 7 positions × 2% ≈ 14% at risk | **OPEN** |
+| 21 | 2026-10-26 | **The scan and the monitor overwrite each other's saves.** Both start on the hour; the scan loads state at :00 and saves ~10 min later, clobbering the monitor's writes. The exit is resurrected as open, then reconciled at :15. | P&L survives, **exit reasons do not: 10 of 88 closed trades read only "reconciled from fill history"** | Fixed in v6 (MAS-6): state lock, reload before save, atomic write; exit reason also encoded in the order id |
+| 22 | 2026-10-27 | **No cooldown after an exit.** Stopped-out contracts get re-bought the same morning; INTC was sold and re-bought three times in one day on contradicting signals. | Pays the spread each round trip | Fixed in v6 (MAS-18): cooldown 3 trading days, 5 after a stop |
+| 23 | 2026-10-29 | **Overnight gaps defeat the 15-minute stop.** NFLX put 2.62 → 1.08 overnight; DOW call 2.40 → 0.68 in two sessions. | **52% of all exits land in the 09:30/09:45 run, totalling −$6,376** | Mitigated in v6 (MAS-10/11): limit ladder, stops only in the first 30 min; a gap still cannot be stopped |
+| 24 | 2026-10-20 | **Local P&L is wrong by design.** Entries recorded at the limit price, exits at the price the monitor last read, not fills. | EL: −$352 local vs −$295 broker; file total −$9,069 vs ≈−$7,400 realized | Fixed in v6 (MAS-7): fills recorded both ways |
+| 25 | 2026-11-07 | **No portfolio-level risk cap.** `--max-orders 1` caps new positions per scan, not total exposure. | 7 positions × 2% ≈ 14% at risk | Fixed in v6 (MAS-19): 5 positions / 10% premium / 4 per direction |
+| 26 | 2026-11-24 | **The host was off for 8½ days** (Nov 18 23:30 → Nov 27 09:54). No scan, no monitor; nothing alerted. Found by a read-only account query (Linear MAS-34). | 6 sessions with 4 open positions unprotected; CSCO traded through its stop | Root cause: host powered off. Alerting added in v6 (MAS-35); needs a heartbeat URL to be live |
+| 27 | 2026-11-30 | **The backtests' fill model was ~10 points too kind.** Exits filled at bar close −2%; real sells averaged −11.8% (−14.6% before 10:30). | $8,741 over 99 exits; most of the claimed exit-rule gain | Measured; `backtests/calibrate_slippage.py`. Quote backtests at ≥10% |
+| 28 | 2026-11-30 | **Per-symbol scan failures were invisible; dotted tickers never scanned** (AGENTS.md bugs #6, #9). | BRK.B and BF.B missing from every scan | Fixed in v6 (MAS-8): coverage line per scan, errors logged by type, dotted tickers kept |
 
 ---
 
@@ -269,6 +359,11 @@ Each of these was found in production, not in testing. Status is as of 2026-11-0
 | 2026-10-14 | Greeks required at entry | optional → mandatory | otherwise the Greek exits run blind | Current |
 | 2026-10-16 | market-hours gate | none → Alpaca clock, checked twice | stale-quote orders and 422 storms | Current |
 | 2026-10-16 | `entry_iv` source | scan → first live read after fill | false IV-crush exits | Current |
+| 2026-11-30 | trend entry filter | — → on (4/5, trend mandatory) | buy only with the stock's trend; MAS-13 | v6, frozen 40 trades |
+| 2026-11-30 | SPY put gate | — → puts only below the 50-day | puts lost under every exit rule with SPY above it; MAS-14 | v6, frozen |
+| 2026-11-30 | technical + Greek exits | on → shadow only | cost vs holding on 7–18 trades; evidence biased by the fill model (see incident 27) | v6, frozen |
+| 2026-11-30 | exit orders | market → limit ladder | worst fills at the open; MAS-10/11 | v6, frozen |
+| 2026-11-30 | cooldown / caps / fallback | none → 3d (5 after stop) / 5 pos, 10%, 4 per side / on | incidents 22, 25; empty hours behind the duplicate guard | v6, frozen |
 
 ---
 
@@ -307,10 +402,10 @@ Breadth: **47 distinct symbols traded out of 503 scanned.**
 
 Worth stating explicitly, because three months of work has circled the same few knobs:
 
-- **A backtest.** There is no backtest harness in this repo. Every parameter was validated, at best, by replaying a few dozen *already-closed* trades against their hourly bars — which cannot evaluate an entry rule, only an exit rule applied to trades the old entry rule chose.
-- **A market-regime filter.** Nothing consults the index. Puts are bought on single-name RSI in a market that has been rising, which is the single clearest pattern in the data (15% win rate over 34 put trades).
+- **A backtest.** *(Partly addressed Nov 30: `backtests/` replays real trades; it still cannot price the trades the bot did not take — the decision log, from v6, makes that possible.)* There was no backtest harness in this repo. Every parameter was validated, at best, by replaying a few dozen *already-closed* trades against their hourly bars — which cannot evaluate an entry rule, only an exit rule applied to trades the old entry rule chose.
+- **A market-regime filter.** *(v6: SPY put gate.)* Nothing consulted the index. Puts are bought on single-name RSI in a market that has been rising, which is the single clearest pattern in the data (15% win rate over 34 put trades).
 - **Anything other than long single-leg options.** No spreads, which would cut the theta and IV-crush exposure that currently works against every position.
-- **A frozen evaluation window.** No rule set has been left alone for a pre-committed number of trades. The longest any configuration has survived is 30 trades (v1), and that only because nobody was watching closely yet.
+- **A frozen evaluation window.** *(v6 pre-registers one: 40 trades.)* No rule set has been left alone for a pre-committed number of trades. The longest any configuration has survived is 30 trades (v1), and that only because nobody was watching closely yet.
 - **Entry/exit symmetry.** The scan's momentum score and the monitor's momentum-divergence rule are computed on different windows and disagree in production (see incident 22).
 - **Per-position review before the fact.** Every trade since Aug 31 was placed unattended, and reviewed only after it closed.
 

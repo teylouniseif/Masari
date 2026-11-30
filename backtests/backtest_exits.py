@@ -13,9 +13,9 @@ look-ahead). Trades still open at the end of the data are marked to the last
 bar and flagged as open.
 
 Usage:
-  python backtest_exits.py --since 2026-10-19
-  python backtest_exits.py --since 2026-10-19 --detail      # per-trade grid
-  python backtest_exits.py --slippage 0.04
+  python -m backtests.backtest_exits --since 2026-10-19
+  python -m backtests.backtest_exits --since 2026-10-19 --detail      # per-trade grid
+  python -m backtests.backtest_exits --slippage 0.04
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import requests
 
-from backtest_technical_entry import (
+from backtests.backtest_technical_entry import (
     TechnicalEntryFilter,
     Trade,
     _ts,

@@ -3,17 +3,78 @@ Options Buying Strategy - Buy and Sell Options for Profit
 This strategy identifies optimal entry points for buying options and determines when to sell them.
 """
 
+import hashlib
 import json
 import math
 import os
+import time
 import pandas as pd
 import numpy as np
+from collections import Counter
 from typing import Any, Dict, List, Optional, Protocol, Tuple
-from datetime import datetime, timedelta
-from dataclasses import dataclass
+from datetime import date, datetime, timedelta
+from dataclasses import asdict, dataclass, fields
+
+from .decision_log import DEFAULT_DECISIONS_LOG, DEFAULT_EXITS_LOG, JsonlLog, new_scan_id, now_iso
+from .state_store import atomic_write_json
+from .trend_filter import TechnicalEntryConfig, TechnicalEntryFilter, below_sma
 
 OPTION_CONTRACT_MULTIPLIER = 100  # shares represented per option contract
 DEFAULT_POSITIONS_STORE = "alpaca_sandbox_positions.json"
+
+STOP_LOSS_REASON = "Stop Loss Hit"
+
+# Why a symbol never reached scoring. "error" is a failure (network, data);
+# everything else is a filter doing its job. Summarised after every scan (MAS-8).
+REJECT_ERROR = "error"
+
+
+def _today_et() -> date:
+    """The exchange's calendar date. The bot's host runs on Eastern time."""
+    return datetime.now().date()
+
+
+def completed_closes(bars: List[Dict[str, Any]], today: Optional[date] = None) -> List[float]:
+    """
+    Closes of finished sessions only. Alpaca stamps a daily bar at midnight
+    Eastern (05:00Z / 04:00Z), so the date prefix of 'start' is the session date.
+    """
+    today_str = (today or _today_et()).isoformat()
+    return [
+        float(bar["close"])
+        for bar in bars
+        if bar.get("close") and str(bar.get("start") or "")[:10] < today_str
+    ]
+
+
+def breakeven_vs_expected_move(
+    premium: float, delta: Optional[float], spot: float, iv: float, dte: int, exit_dte: int = 5
+) -> Dict[str, Optional[float]]:
+    """
+    MAS-30: how far the stock must move to earn back the premium, against how
+    far it can be expected to move while the position is held.
+
+    breakeven_move  premium / |delta|, the first-order move that adds the
+                    premium to the option's value (dollars of underlying).
+    expected_move   spot * IV * sqrt(hold / 365), one standard deviation over
+                    the hold, which ends at the time-decay exit (exit_dte).
+    breakeven_ratio expected_move / breakeven_move. Above 1, a one-sigma move
+                    pays for the premium; below 1 it does not.
+    """
+    out: Dict[str, Optional[float]] = {
+        'breakeven_move': None, 'expected_move': None, 'breakeven_ratio': None,
+    }
+    if not premium or premium <= 0 or not delta or not spot or spot <= 0 or not iv or iv <= 0:
+        return out
+    hold_days = max(int(dte) - exit_dte, 1)
+    breakeven_move = premium / abs(float(delta))
+    expected_move = spot * iv * math.sqrt(hold_days / 365)
+    out.update(
+        breakeven_move=breakeven_move,
+        expected_move=expected_move,
+        breakeven_ratio=expected_move / breakeven_move if breakeven_move > 0 else None,
+    )
+    return out
 
 
 class OptionsDataFetcher(Protocol):
@@ -42,8 +103,10 @@ class OptionsBuyCriteria:
     min_price: float = 20.0
     max_price: float = 500.0
     min_volume: int = 10000
-    min_market_cap: float = 1_000_000_000  # $1B
-    
+    # min_market_cap ($1B) was defined here and never checked (AGENTS.md bug #8).
+    # Removed rather than wired up (MAS-26): Alpaca has no market-cap field, and
+    # every S&P 500 constituent clears $1B by a wide margin anyway.
+
     # Options Criteria
     min_days_to_expiry: int = 7  # TESTING value — raise to 21 (3 weeks) before going live.
     # Must stay > 5: the time-decay exit fires at (dte_at_entry - days_held) <= 5,
@@ -123,19 +186,134 @@ class OptionsBuyCriteria:
     exit_max_delta: float = 0.85  # |delta| above this: behaves like stock, leverage spent
     exit_iv_crush: float = 0.25  # IV down 25% or more from entry
 
+    # ------------------------------------------------------------------ #
+    # v6 roadmap settings (ROADMAP.md). Every default reproduces the v5
+    # behaviour; config/v6.json switches them on together (MAS-23) so the
+    # frozen evaluation window measures one configuration.
+    # ------------------------------------------------------------------ #
+
+    # MAS-13: trend entry filter. off | shadow (decide and log only) | on (reject).
+    entry_trend_filter: str = "off"
+    trend_min_score: int = 4  # of 5 signals with the trend; trend itself mandatory
+    # MAS-14: puts only while SPY's last completed close is below its N-day SMA.
+    put_market_gate: str = "off"  # off | shadow | on
+    put_market_gate_sma: int = 50
+
+    # MAS-10: exits as a limit ladder from the mid toward the bid instead of a
+    # market order. Stops get a shorter wait per step: in a falling market a
+    # slow ladder can do worse than the market order it replaces.
+    exit_order_style: str = "market"  # market | limit
+    exit_limit_steps: int = 3
+    exit_limit_wait_seconds: float = 30.0
+    stop_limit_wait_seconds: float = 10.0
+    exit_cross_dte: int = 2  # at or below this DTE, cross the spread at once
+    # MAS-11: for this many minutes after the open only the stop loss may sell,
+    # and only through the limit ladder. 0 disables.
+    open_guard_minutes: int = 0
+
+    # MAS-12: entry price. ask = pay the full ask (v5). mid_plus = mid plus a
+    # fraction of the spread, repriced once to the ask if it does not fill.
+    entry_price_style: str = "ask"
+    entry_mid_plus_fraction: float = 0.25
+    entry_reprice_seconds: float = 120.0
+
+    # MAS-17: the October technical and Greek exits. When disabled they are
+    # still evaluated and logged as shadow exits ("would have exited").
+    technical_exits_enabled: bool = True
+    greek_exits_enabled: bool = True
+
+    # MAS-18: cooldown after an exit, in trading days, per underlying. 0 = off.
+    cooldown_days: int = 0
+    cooldown_days_after_stop: int = 0
+
+    # MAS-19: portfolio caps, counting broker positions plus working entry
+    # orders. 0 disables each.
+    max_open_positions: int = 0
+    max_total_premium_pct: float = 0.0  # % of equity across all open premium
+    max_same_direction: int = 0
+
+    # MAS-27: walk down the ranked list past blocked candidates.
+    fallback_to_next_candidate: bool = False
+    max_order_attempts: int = 10
+
+    # MAS-29 / MAS-30: scoring. legacy = _calculate_opportunity_score (v5).
+    # split = rank stocks on the directional signal, then pick the contract by
+    # rule. Both picks are always computed and logged; this picks which trades.
+    scoring_mode: str = "legacy"
+    split_target_delta: float = 0.50
+    split_min_dte: int = 21
+
+    # MAS-31: skip a stock reporting earnings within this many calendar days. 0 = off.
+    skip_earnings_within_days: int = 0
+
+
+def criteria_from_config(path: Optional[str]) -> "OptionsBuyCriteria":
+    """
+    Defaults overridden by a JSON config file. An unknown key is an error, so a
+    typo cannot silently leave a switch at its default. Keys starting with "_"
+    are comments.
+    """
+    criteria = OptionsBuyCriteria()
+    if not path:
+        return criteria
+    with open(path, encoding="utf-8") as handle:
+        overrides = json.load(handle)
+    overrides = {k: v for k, v in overrides.items() if not k.startswith("_")}
+    known = {f.name for f in fields(OptionsBuyCriteria)}
+    unknown = sorted(set(overrides) - known)
+    if unknown:
+        raise ValueError(f"Unknown settings in {path}: {', '.join(unknown)}")
+    for key, value in overrides.items():
+        setattr(criteria, key, value)
+    return criteria
+
+
+def criteria_hash(criteria: "OptionsBuyCriteria") -> str:
+    """Short hash of every setting, logged on each run (MAS-23)."""
+    blob = json.dumps(asdict(criteria), sort_keys=True, default=str)
+    return hashlib.sha256(blob.encode()).hexdigest()[:12]
+
+
 class OptionsBuyStrategy:
     """
     Strategy for buying options and finding optimal exit points
     """
     
-    def __init__(self, data_fetcher: OptionsDataFetcher):
+    def __init__(
+        self,
+        data_fetcher: OptionsDataFetcher,
+        criteria: Optional[OptionsBuyCriteria] = None,
+        decisions_log: Optional[str] = DEFAULT_DECISIONS_LOG,
+        exits_log: Optional[str] = DEFAULT_EXITS_LOG,
+        earnings_calendar: Any = None,
+    ):
         self.data_fetcher = data_fetcher
-        self.criteria = OptionsBuyCriteria()
+        self.criteria = criteria or OptionsBuyCriteria()
         self._realized_vol_cache: Dict[str, List[float]] = {}
+        # Filled in bulk at the start of a scan (MAS-32); per-symbol fetches
+        # are only the fallback when a symbol is missing from the batch.
+        self._quote_cache: Dict[str, Dict[str, Any]] = {}
+        self._bars_cache: Dict[str, List[Dict[str, Any]]] = {}
+        self.trend_filter = TechnicalEntryFilter(
+            TechnicalEntryConfig(min_score=self.criteria.trend_min_score)
+        )
+        self.decisions_log = JsonlLog(decisions_log)
+        self.exits_log = JsonlLog(exits_log)
+        self.earnings_calendar = earnings_calendar
+        self.config_hash = criteria_hash(self.criteria)
+        # SPY regime for the scan in progress (MAS-14); None = unknown.
+        self.spy_below_sma: Optional[bool] = None
+        self.spy_closes: List[float] = []
+        self.scan_id: Optional[str] = None
+        self.last_scan: Dict[str, Any] = {}
 
         # Track open positions
         self.open_positions = []
         self.closed_positions = []
+        # Entry orders that died without filling, kept for the fill rate (MAS-12/24).
+        self.unfilled_entries: List[Dict[str, Any]] = []
+        # Run bookkeeping kept in the state file (last monitor run, for outage detection).
+        self.state_meta: Dict[str, Any] = {}
     
     def _calculate_rsi(self, prices: List[float], period: int = 14) -> float:
         """Calculate RSI indicator"""
@@ -169,13 +347,34 @@ class OptionsBuyStrategy:
         normalized_momentum = 1 / (1 + np.exp(-momentum * 10))
         return normalized_momentum
     
-    def _get_option_chain_analysis(self, symbol: str, current_price: float) -> Dict:
+    def _fetch_option_chain(self, symbol: str, sides: Optional[set] = None) -> Dict:
+        """
+        The chain scoped to the DTE window, and to one side when only one can
+        trade. Unscoped, AAPL's chain is several 1000-contract pages; scoped to
+        7-45 DTE it is one (MAS-32).
+        """
+        today = _today_et()
+        kwargs: Dict[str, Any] = {
+            'expiration_date_gte': (today + timedelta(days=self.criteria.min_days_to_expiry)).isoformat(),
+            'expiration_date_lte': (today + timedelta(days=self.criteria.max_days_to_expiry + 1)).isoformat(),
+        }
+        if sides is not None and len(sides) == 1:
+            kwargs['option_type'] = next(iter(sides))
+        try:
+            return self.data_fetcher.get_option_chain(symbol, **kwargs)
+        except TypeError:
+            # A fetcher without the filter parameters (tests, older fetchers).
+            return self.data_fetcher.get_option_chain(symbol)
+
+    def _get_option_chain_analysis(
+        self, symbol: str, current_price: float, sides: Optional[set] = None
+    ) -> Dict:
         """Get and analyze option chain for a symbol"""
         try:
-            option_chain = self.data_fetcher.get_option_chain(symbol)
-            
+            option_chain = self._fetch_option_chain(symbol, sides)
+
             if not option_chain or 'optionChain' not in option_chain:
-                return {'error': 'No option chain data'}
+                return {'error': 'No option chain data', 'reject': REJECT_ERROR}
             
             # Find options within our DTE range
             suitable_options = []
@@ -193,11 +392,13 @@ class OptionsBuyStrategy:
                             
                             # Analyze calls
                             call_data = self._resolve_option_leg_data(strike_data, "call", option_quote_lookup)
-                            if call_data and self._is_option_suitable(
+                            if (sides is None or 'call' in sides) and call_data and self._is_option_suitable(
                                 call_data, strike_price, "call", current_price, dte
                             ):
                                 suitable_options.append({
                                     'type': 'call',
+                                    'option_symbol': call_data.get('symbol'),
+                                    'expiry': str(chain['expiryDate'])[:10],
                                     'strike': strike_price,
                                     'dte': dte,
                                     'bid': call_data.get('bid', 0),
@@ -210,11 +411,13 @@ class OptionsBuyStrategy:
 
                             # Analyze puts
                             put_data = self._resolve_option_leg_data(strike_data, "put", option_quote_lookup)
-                            if put_data and self._is_option_suitable(
+                            if (sides is None or 'put' in sides) and put_data and self._is_option_suitable(
                                 put_data, strike_price, "put", current_price, dte
                             ):
                                 suitable_options.append({
                                     'type': 'put',
+                                    'option_symbol': put_data.get('symbol'),
+                                    'expiry': str(chain['expiryDate'])[:10],
                                     'strike': strike_price,
                                     'dte': dte,
                                     'bid': put_data.get('bid', 0),
@@ -228,7 +431,11 @@ class OptionsBuyStrategy:
             return {'options': suitable_options}
             
         except Exception as e:
-            return {'error': f'Error analyzing option chain: {str(e)}'}
+            print(f"[scan-error] {symbol}: option chain: {type(e).__name__}: {e}")
+            return {
+                'error': f'Error analyzing option chain: {type(e).__name__}: {e}',
+                'reject': REJECT_ERROR,
+            }
 
     @staticmethod
     def _leg_greeks(leg: Dict) -> Dict[str, Optional[float]]:
@@ -403,7 +610,9 @@ class OptionsBuyStrategy:
             structure['regime'], structure['breakout_level'] = regime, level
         return structure
 
-    def _realized_volatility_distribution(self, symbol: str, window: int = 20) -> List[float]:
+    def _realized_volatility_distribution(
+        self, symbol: str, window: int = 20, bars: Optional[List[Dict]] = None
+    ) -> List[float]:
         """
         Rolling annualized realized volatility over the past year, used as the
         reference distribution for ranking today's implied volatility.
@@ -417,7 +626,8 @@ class OptionsBuyStrategy:
         if symbol in self._realized_vol_cache:
             return self._realized_vol_cache[symbol]
 
-        bars = self.data_fetcher.get_historical_data(symbol, period='1y', interval='1d') or []
+        if bars is None:
+            bars = self.data_fetcher.get_historical_data(symbol, period='1y', interval='1d') or []
         closes = [bar['close'] for bar in bars if bar.get('close')]
 
         distribution: List[float] = []
@@ -482,10 +692,15 @@ class OptionsBuyStrategy:
             theta = option.get('theta')
             theta_burn = abs(theta) / mid_price if theta is not None and mid_price > 0 else None
             
-            # Calculate risk/reward
+            # Calculate risk/reward. Kept as-is for the legacy scorer, but note
+            # it is not a measurement (MAS-30): out of the money it is always
+            # exactly 2.0, in the money always below 1.
             max_risk = mid_price
             potential_profit = intrinsic_value if intrinsic_value > 0 else mid_price * 2
             risk_reward = potential_profit / max_risk if max_risk > 0 else 0
+            breakeven = breakeven_vs_expected_move(
+                premium=mid_price, delta=delta, spot=current_price, iv=iv, dte=dte
+            )
             
             return {
                 'mid_price': mid_price,
@@ -498,6 +713,7 @@ class OptionsBuyStrategy:
                 'theta': theta,
                 'vega': option.get('vega'),
                 'theta_burn': theta_burn,
+                **breakeven,
                 'time_decay_daily': abs(theta) if theta is not None else (time_value / dte if dte > 0 else 0)
             }
             
@@ -506,10 +722,19 @@ class OptionsBuyStrategy:
     
     def _calculate_call_delta(self, spot: float, strike: float, iv: float, dte: int) -> float:
         """Black-Scholes call delta, N(d1), ignoring rates and dividends."""
+        # Degenerate inputs used to divide by zero and spam RuntimeWarnings
+        # (AGENTS.md bug #10). At expiry, or with no volatility, the option is
+        # worth its intrinsic value and delta is a step function.
+        if not spot or not strike or spot <= 0 or strike <= 0:
+            return 0.5
+        if dte <= 0 or not iv or iv <= 0:
+            if spot == strike:
+                return 0.5
+            return 1.0 if spot > strike else 0.0
         try:
-            d1 = (np.log(spot / strike) + (iv**2 / 2) * (dte / 365)) / (iv * np.sqrt(dte / 365))
+            d1 = (math.log(spot / strike) + (iv**2 / 2) * (dte / 365)) / (iv * math.sqrt(dte / 365))
             return 0.5 * (1 + math.erf(d1 / math.sqrt(2)))
-        except:
+        except (ValueError, ZeroDivisionError, OverflowError):
             return 0.5
     
     def _calculate_put_delta(self, spot: float, strike: float, iv: float, dte: int) -> float:
@@ -519,9 +744,13 @@ class OptionsBuyStrategy:
     
     def _calculate_probability_of_profit(self, spot: float, strike: float, iv: float, dte: int, option_type: str) -> float:
         """Calculate probability of profit"""
+        if dte <= 0 or not iv or iv <= 0 or not spot or spot <= 0:
+            if option_type == 'call':
+                return 0.9 if spot > strike else 0.1
+            return 0.9 if spot < strike else 0.1
         try:
             # Simplified probability calculation
-            expected_move = spot * iv * np.sqrt(dte / 365)
+            expected_move = spot * iv * math.sqrt(dte / 365)
             
             if option_type == 'call':
                 # Probability spot moves above strike
@@ -530,114 +759,253 @@ class OptionsBuyStrategy:
                 # Probability spot moves below strike
                 prob = 1 / (1 + np.exp((spot - strike - expected_move/2) / (expected_move/3)))
             
-            return max(0.1, min(0.9, prob))
-        except:
+            return max(0.1, min(0.9, float(prob)))
+        except (ValueError, ZeroDivisionError, OverflowError, FloatingPointError):
             return 0.5
     
-    def analyze_stock_for_options(self, symbol: str) -> Dict:
-        """Analyze a stock for options buying opportunities"""
-        try:
-            # Get stock data
+    def _get_quote_cached(self, symbol: str) -> Optional[Dict[str, Any]]:
+        quote = self._quote_cache.get(symbol)
+        if quote is None:
             quote = self.data_fetcher.get_quote(symbol)
+        return quote
+
+    def _get_daily_bars(self, symbol: str) -> List[Dict[str, Any]]:
+        """
+        One year of daily bars, fetched once per stock per scan (MAS-32). The
+        indicators read the tail of this, the IV-richness gate the whole year,
+        and the trend filter its completed sessions.
+        """
+        bars = self._bars_cache.get(symbol)
+        if bars is None:
+            bars = self.data_fetcher.get_historical_data(symbol, period='1y', interval='1d') or []
+            self._bars_cache[symbol] = bars
+        return bars
+
+    def _allowed_sides(
+        self, structure: Dict[str, Any], trend: Dict[str, Dict[str, Any]]
+    ) -> Tuple[set, Dict[str, str]]:
+        """
+        Sides still tradeable from the stock's daily bars alone, before any
+        option data is fetched (MAS-28), and why each excluded side was excluded.
+        Shadow-mode filters annotate but never exclude.
+        """
+        sides = {'call', 'put'}
+        why: Dict[str, str] = {}
+        with_breakout = {'breakout_up': 'call', 'breakout_down': 'put'}.get(structure['regime'])
+        if with_breakout:
+            for side in sides - {with_breakout}:
+                why[side] = f"against {structure['regime']}"
+            sides = {with_breakout}
+        if self.criteria.entry_trend_filter == 'on':
+            for side in list(sides):
+                if not trend[side]['take']:
+                    why[side] = f"trend filter: {trend[side]['reason']}"
+                    sides.discard(side)
+        if self.criteria.put_market_gate == 'on' and 'put' in sides and not self.spy_below_sma:
+            why['put'] = 'SPY put gate: SPY not below its SMA'
+            sides.discard('put')
+        return sides, why
+
+    def analyze_stock_for_options(self, symbol: str) -> Dict:
+        """
+        Analyze a stock for options buying opportunities.
+
+        Order of checks (MAS-28): price/volume -> daily bars -> regime, trend
+        filter, SPY gate, earnings -> option chain. Rejecting on the stock's own
+        bars first means most names never cost an option-chain request. Every
+        rejection carries a 'reject' code for the scan coverage summary (MAS-8).
+        """
+        try:
+            quote = self._get_quote_cached(symbol)
             if not quote:
-                return {'symbol': symbol, 'error': 'Could not fetch quote'}
-            
+                return {'symbol': symbol, 'error': 'Could not fetch quote', 'reject': REJECT_ERROR}
+
             current_price = quote['lastTradePrice']
             volume = quote.get('volume', 0)
-            
-            # Check basic stock criteria
+
             if current_price < self.criteria.min_price or current_price > self.criteria.max_price:
-                return {'symbol': symbol, 'error': f'Price ${current_price:.2f} outside range'}
-            
+                return {'symbol': symbol, 'error': f'Price ${current_price:.2f} outside range',
+                        'reject': 'price'}
+
             if volume < self.criteria.min_volume:
-                return {'symbol': symbol, 'error': f'Volume {volume:,} too low'}
-            
-            # Get historical data for technical analysis
-            end_date = datetime.now().strftime('%Y-%m-%d')
-            start_date = (datetime.now() - timedelta(days=100)).strftime('%Y-%m-%d')
-            historical_data = self.data_fetcher.get_historical_data(symbol, start_date, end_date)
-            
-            if not historical_data:
-                return {'symbol': symbol, 'error': 'Could not fetch historical data'}
-            
+                return {'symbol': symbol, 'error': f'Volume {volume:,} too low', 'reject': 'volume'}
+
+            year_bars = self._get_daily_bars(symbol)
+            if not year_bars:
+                return {'symbol': symbol, 'error': 'Could not fetch historical data',
+                        'reject': REJECT_ERROR}
+            # The v5 indicators were computed on 100 calendar days of bars; they
+            # only read the tail, so the same slice of the year gives the same values.
+            cutoff = (_today_et() - timedelta(days=100)).isoformat()
+            historical_data = [b for b in year_bars if str(b.get('start') or '')[:10] >= cutoff]
+
             prices = [bar['close'] for bar in historical_data]
             rsi = self._calculate_rsi(prices, self.criteria.rsi_period)
             momentum = self._calculate_momentum(prices, self.criteria.momentum_period)
             structure = self._price_structure(historical_data, current_price)
-            
-            # Get option chain analysis
+
+            closes = completed_closes(year_bars)
+            trend = {
+                side: self.trend_filter.evaluate(closes, side).to_dict() for side in ('call', 'put')
+            }
+            context = {
+                'symbol': symbol, 'current_price': current_price, 'rsi': rsi,
+                'momentum': momentum, 'structure': structure, 'trend': trend,
+                'relative_strength': self._relative_strength(closes),
+            }
+
+            sides, excluded = self._allowed_sides(structure, trend)
+            if not sides:
+                code = 'trend_filter' if any('trend filter' in v for v in excluded.values()) else 'gate'
+                if all('against' in v for v in excluded.values()):
+                    code = 'breakout_side'
+                return {**context, 'error': '; '.join(f'{k}: {v}' for k, v in sorted(excluded.items())),
+                        'reject': code}
+
+            if self.criteria.skip_earnings_within_days > 0 and self.earnings_calendar is not None:
+                report = self.earnings_calendar.next_report(
+                    symbol, _today_et(), self.criteria.skip_earnings_within_days
+                )
+                if report is not None:
+                    return {**context, 'error': f'Earnings on {report}', 'reject': 'earnings'}
+
+            # Both sides are fetched even when one is excluded: the IV-richness
+            # gate below reads the contracts nearest the money on both sides,
+            # as it always has. Scoped to the DTE window this is one page.
             option_analysis = self._get_option_chain_analysis(symbol, current_price)
             if 'error' in option_analysis:
-                return {'symbol': symbol, 'error': option_analysis['error']}
-            
+                return {**context, 'error': option_analysis['error'],
+                        'reject': option_analysis.get('reject', REJECT_ERROR)}
+
             suitable_options = option_analysis['options']
             if not suitable_options:
-                return {'symbol': symbol, 'error': 'No suitable options found'}
+                return {**context, 'error': 'No suitable options found', 'reject': 'no_contracts'}
 
             implied_volatility = self._current_implied_volatility(suitable_options, current_price)
             iv_percentile = None
             if implied_volatility is not None:
                 iv_percentile = self._implied_volatility_percentile(
-                    implied_volatility, self._realized_volatility_distribution(symbol)
+                    implied_volatility, self._realized_volatility_distribution(symbol, bars=year_bars)
                 )
             if iv_percentile is not None and iv_percentile > self.criteria.max_iv_percentile:
                 return {
-                    'symbol': symbol,
+                    **context,
                     'error': (
                         f'Premium too rich: IV {implied_volatility:.1%} ranks at the '
                         f'{iv_percentile:.0f}th percentile of this name\'s realized '
                         f'volatility (max {self.criteria.max_iv_percentile:.0f})'
                     ),
+                    'reject': 'iv_rich',
                 }
 
             # On a breakout only trade with it: calls above broken resistance,
-            # puts below broken support. The opposing side is not scored at all.
-            with_breakout = {'breakout_up': 'call', 'breakout_down': 'put'}.get(structure['regime'])
-            if with_breakout:
-                suitable_options = [o for o in suitable_options if o['type'] == with_breakout]
-                if not suitable_options:
-                    return {
-                        'symbol': symbol,
-                        'error': (
-                            f"{structure['regime']} through {structure['breakout_level']:.2f} "
-                            f"but no suitable {with_breakout}s"
-                        ),
-                    }
+            # puts below broken support. The opposing side is not scored at all;
+            # nor is a side the trend filter or SPY gate excluded.
+            suitable_options = [o for o in suitable_options if o['type'] in sides]
+            if not suitable_options:
+                return {**context, 'error': f"no suitable {'/'.join(sorted(sides))}s",
+                        'reject': 'no_contracts'}
 
-            # Score the opportunities
-            best_opportunities = []
+            scored = []
             for option in suitable_options:
                 metrics = self._calculate_option_metrics(symbol, option, current_price)
                 if 'error' in metrics:
                     continue
-                
-                # Calculate opportunity score
-                score = self._calculate_opportunity_score(option, metrics, rsi, momentum, structure)
-                
-                best_opportunities.append({
+                legacy = self._calculate_opportunity_score(option, metrics, rsi, momentum, structure)
+                scored.append({
                     'option': option,
                     'metrics': metrics,
-                    'score': score
+                    'legacy_score': legacy,
+                    'score': legacy,
                 })
-            
-            # Sort by score and return top opportunities
-            best_opportunities.sort(key=lambda x: x['score'], reverse=True)
-            
+
+            split_pick = self._split_pick(scored, context)
+            for opp in scored:
+                opp['split_score'] = split_pick['signal_score'].get(opp['option']['type'])
+            if self.criteria.scoring_mode == 'split':
+                for opp in scored:
+                    chosen = split_pick['contract'] is not None and opp is split_pick['contract']
+                    # Only the rule-picked contract of each stock competes, on
+                    # the stock's signal score.
+                    opp['score'] = opp['split_score'] if chosen else -1
+                scored = [o for o in scored if o['score'] >= 0]
+
+            scored.sort(key=lambda x: x['score'], reverse=True)
+            top = scored[:5]
+            # Log both picks (MAS-29): keep the rule-picked contract in the
+            # list even when the legacy scorer ranks it below its top 5. It
+            # cannot change the stock's best candidate, which is the top score.
+            if split_pick['contract'] is not None and split_pick['contract'] not in top:
+                top.append(split_pick['contract'])
+            # And the best contract at 21+ DTE, so the 7 vs 21 DTE question
+            # (MAS-20) can be answered from the log.
+            long_dated = [o for o in scored if o['option']['dte'] >= 21]
+            if long_dated and long_dated[0] not in top:
+                top.append(long_dated[0])
+
             return {
-                'symbol': symbol,
-                'current_price': current_price,
-                'rsi': rsi,
-                'momentum': momentum,
+                **context,
                 'implied_volatility': implied_volatility,
                 'iv_percentile': iv_percentile,
-                'structure': structure,
-                'opportunities': best_opportunities[:5],  # Top 5
+                'opportunities': top,  # Top 5 (+ the split pick)
+                'split_pick': (split_pick['contract'] or {}).get('option', {}).get('option_symbol'),
                 'total_options': len(suitable_options)
             }
-            
+
         except Exception as e:
-            return {'symbol': symbol, 'error': f'Analysis error: {str(e)}'}
-    
+            print(f"[scan-error] {symbol}: {type(e).__name__}: {e}")
+            return {'symbol': symbol, 'error': f'Analysis error: {type(e).__name__}: {e}',
+                    'reject': REJECT_ERROR}
+
+    def _relative_strength(self, closes: List[float], period: int = 20) -> Optional[float]:
+        """Stock's 20-day return minus SPY's over the same sessions (MAS-29)."""
+        spy = self.spy_closes
+        if len(closes) <= period or len(spy) <= period:
+            return None
+        return (closes[-1] / closes[-period - 1] - 1) - (spy[-1] / spy[-period - 1] - 1)
+
+    def _signal_score(self, side: str, context: Dict[str, Any]) -> float:
+        """
+        MAS-29: how strongly the STOCK says `side`, with no contract features.
+        Regime 0/30, trend-filter signals 0-30, momentum 0-20, relative strength
+        vs SPY -10..+10.
+        """
+        structure = context['structure']
+        with_breakout = {'breakout_up': 'call', 'breakout_down': 'put'}.get(structure.get('regime'))
+        score = 30.0 if with_breakout == side else 0.0
+        score += 6.0 * context['trend'][side]['score']
+        momentum = context['momentum']
+        score += 20.0 * (momentum if side == 'call' else 1 - momentum)
+        rs = context.get('relative_strength')
+        if rs is not None:
+            rs = max(-0.10, min(0.10, rs if side == 'call' else -rs))
+            score += 100.0 * rs
+        return score
+
+    def _split_pick(self, scored: List[Dict], context: Dict[str, Any]) -> Dict[str, Any]:
+        """
+        MAS-29: choose the side by signal score, then the contract by rule:
+        |delta| nearest split_target_delta, DTE at or above split_min_dte when
+        any qualify, then the tightest spread. Liquidity is already a pass/fail
+        filter in _is_option_suitable and earns no points here.
+        """
+        sides = sorted({o['option']['type'] for o in scored})
+        signal = {side: self._signal_score(side, context) for side in sides}
+        if not sides:
+            return {'signal_score': signal, 'contract': None}
+        side = max(sides, key=lambda s: signal[s])
+        pool = [o for o in scored if o['option']['type'] == side]
+        long_dated = [o for o in pool if o['option']['dte'] >= self.criteria.split_min_dte]
+        pool = long_dated or pool
+
+        def spread(o: Dict) -> float:
+            ask = o['option'].get('ask') or 0
+            return (ask - (o['option'].get('bid') or 0)) / ask if ask > 0 else 1.0
+
+        target = self.criteria.split_target_delta
+        best = min(pool, key=lambda o: (round(abs(abs(o['metrics']['delta']) - target), 2), spread(o)))
+        return {'signal_score': signal, 'contract': best}
+
     def _calculate_opportunity_score(
         self,
         option: Dict,
@@ -722,29 +1090,182 @@ class OptionsBuyStrategy:
 
         return max(0, score)  # Don't allow negative scores
     
+    def prefetch(self, symbols: List[str]) -> None:
+        """
+        Load every symbol's quote and year of daily bars in a handful of
+        multi-symbol requests instead of two-to-three per symbol (MAS-32).
+        Anything the batch misses is fetched per symbol later.
+        """
+        if hasattr(self.data_fetcher, 'get_quotes'):
+            try:
+                self._quote_cache.update(self.data_fetcher.get_quotes(symbols))
+            except Exception as exc:
+                print(f"[scan] batch quotes failed, falling back per symbol: {type(exc).__name__}: {exc}")
+        if hasattr(self.data_fetcher, 'get_daily_bars_multi'):
+            try:
+                start = (datetime.utcnow() - timedelta(days=365)).strftime('%Y-%m-%d')
+                self._bars_cache.update(self.data_fetcher.get_daily_bars_multi(symbols, start))
+            except Exception as exc:
+                print(f"[scan] batch bars failed, falling back per symbol: {type(exc).__name__}: {exc}")
+
+    def refresh_market_regime(self) -> Optional[bool]:
+        """SPY vs its put_market_gate_sma, from completed sessions (MAS-14)."""
+        try:
+            bars = self._get_daily_bars('SPY')
+            self.spy_closes = completed_closes(bars)
+            self.spy_below_sma = below_sma(self.spy_closes, self.criteria.put_market_gate_sma)
+        except Exception as exc:
+            print(f"[scan-error] SPY: {type(exc).__name__}: {exc}")
+            self.spy_closes, self.spy_below_sma = [], None
+        return self.spy_below_sma
+
     def find_best_opportunities(self, symbols: List[str]) -> List[Dict]:
-        """Find the best options buying opportunities from a list of symbols"""
-        opportunities = []
-        
+        """
+        Find the best options buying opportunities from a list of symbols.
+
+        Returns one candidate per stock, its best contract, ranked by score
+        (MAS-27: the pooled list used to hold five contracts of the same stock,
+        so falling back to "the next one" bought the same name). The full scan
+        result, rejections included, is kept on self.last_scan for the decision
+        log and the coverage summary.
+        """
+        started = time.monotonic()
+        self.scan_id = new_scan_id()
+        requests_before = dict(getattr(self.data_fetcher, 'request_counts', {}) or {})
+        self.prefetch(list(symbols) + ['SPY'])
+        self.refresh_market_regime()
+
+        opportunities: List[Dict] = []
+        rejected: List[Dict] = []
+        counts: Counter = Counter()
         for symbol in symbols:
             analysis = self.analyze_stock_for_options(symbol)
-            
-            if 'error' not in analysis and analysis.get('opportunities'):
-                for opp in analysis['opportunities']:
-                    opportunities.append({
-                        'symbol': symbol,
-                        'current_price': analysis['current_price'],
-                        'rsi': analysis['rsi'],
-                        'momentum': analysis['momentum'],
-                        'structure': analysis['structure'],
-                        'option': opp['option'],
-                        'metrics': opp['metrics'],
-                        'score': opp['score']
-                    })
-        
-        # Sort by score and return top opportunities
+
+            if 'error' in analysis:
+                counts[analysis.get('reject', REJECT_ERROR)] += 1
+                rejected.append(analysis)
+                continue
+            if not analysis.get('opportunities'):
+                counts['no_contracts'] += 1
+                rejected.append({**analysis, 'error': 'nothing scored', 'reject': 'no_contracts'})
+                continue
+            counts['scored'] += 1
+            for rank, opp in enumerate(analysis['opportunities']):
+                opportunities.append({
+                    'symbol': symbol,
+                    'current_price': analysis['current_price'],
+                    'rsi': analysis['rsi'],
+                    'momentum': analysis['momentum'],
+                    'structure': analysis['structure'],
+                    'trend': analysis['trend'],
+                    'relative_strength': analysis.get('relative_strength'),
+                    'iv_percentile': analysis.get('iv_percentile'),
+                    'split_pick': analysis.get('split_pick'),
+                    'option': opp['option'],
+                    'metrics': opp['metrics'],
+                    'score': opp['score'],
+                    'legacy_score': opp.get('legacy_score'),
+                    'split_score': opp.get('split_score'),
+                    'symbol_rank': rank,
+                })
+
         opportunities.sort(key=lambda x: x['score'], reverse=True)
-        return opportunities
+        best_per_stock: List[Dict] = []
+        seen = set()
+        for opp in opportunities:
+            if opp['symbol'] not in seen:
+                seen.add(opp['symbol'])
+                best_per_stock.append(opp)
+
+        elapsed = time.monotonic() - started
+        requests_after = dict(getattr(self.data_fetcher, 'request_counts', {}) or {})
+        used = {h: requests_after.get(h, 0) - requests_before.get(h, 0) for h in requests_after}
+        self.last_scan = {
+            'scan_id': self.scan_id,
+            'candidates': opportunities,
+            'rejected': rejected,
+            'counts': dict(counts),
+            'symbols': len(symbols),
+            'elapsed_seconds': elapsed,
+            'requests': used,
+        }
+        self.print_coverage()
+        return best_per_stock
+
+    def print_coverage(self) -> None:
+        """One summary line per scan (MAS-8): a scan that covered 300 of 503 symbols must look different."""
+        scan = self.last_scan
+        counts = scan.get('counts', {})
+        parts = ", ".join(f"{k} {v}" for k, v in sorted(counts.items()) if k not in ('scored', REJECT_ERROR))
+        requests_used = ", ".join(f"{h} {n}" for h, n in sorted(scan.get('requests', {}).items()))
+        print(
+            f"[scan-coverage] {scan.get('scan_id')}: {scan.get('symbols', 0)} symbols | "
+            f"scored {counts.get('scored', 0)} | errors {counts.get(REJECT_ERROR, 0)} | "
+            f"rejected: {parts or 'none'} | SPY below {self.criteria.put_market_gate_sma}d SMA: "
+            f"{self.spy_below_sma} | {scan.get('elapsed_seconds', 0):.0f}s"
+            + (f" | requests: {requests_used}" if requests_used else "")
+        )
+        errors = [r for r in scan.get('rejected', []) if r.get('reject') == REJECT_ERROR]
+        for r in errors[:20]:
+            print(f"[scan-error] {r['symbol']}: {r.get('error')}")
+        if len(errors) > 20:
+            print(f"[scan-error] ... and {len(errors) - 20} more")
+
+    def write_decision_log(self, outcomes: Optional[Dict[str, Dict[str, Any]]] = None) -> None:
+        """
+        MAS-9: one line per pooled candidate and one per rejected symbol.
+        outcomes maps option_symbol -> {'ordered': bool, 'reason': str} for the
+        candidates the executor considered; the rest were simply ranked lower.
+        """
+        scan = self.last_scan
+        if not scan:
+            return
+        outcomes = outcomes or {}
+        base = {
+            'time': now_iso(), 'scan_id': scan['scan_id'], 'config_hash': self.config_hash,
+            'scoring_mode': self.criteria.scoring_mode,
+            'spy_below_sma': self.spy_below_sma,
+        }
+        lines = []
+        ranked = sorted(scan['candidates'], key=lambda x: x['score'], reverse=True)
+        for overall_rank, opp in enumerate(ranked):
+            option, metrics = opp['option'], opp['metrics']
+            structure = opp.get('structure') or {}
+            bid, ask = option.get('bid') or 0, option.get('ask') or 0
+            outcome = outcomes.get(option.get('option_symbol') or '', {})
+            trend = (opp.get('trend') or {}).get(option['type'], {})
+            gate_ok = option['type'] == 'call' or bool(self.spy_below_sma)
+            lines.append({
+                **base, 'kind': 'candidate', 'rank': overall_rank,
+                'symbol_rank': opp.get('symbol_rank'),
+                'symbol': opp['symbol'], 'option_symbol': option.get('option_symbol'),
+                'type': option['type'], 'strike': option['strike'], 'expiry': option.get('expiry'),
+                'dte': option['dte'], 'bid': bid, 'ask': ask, 'mid': (bid + ask) / 2,
+                'iv': option.get('iv'), 'delta': metrics.get('delta'), 'theta': metrics.get('theta'),
+                'stock_price': opp['current_price'], 'score': opp['score'],
+                'legacy_score': opp.get('legacy_score'), 'split_score': opp.get('split_score'),
+                'split_pick': opp.get('split_pick') == option.get('option_symbol'),
+                'breakeven_ratio': metrics.get('breakeven_ratio'),
+                'regime': structure.get('regime'), 'breakout_level': structure.get('breakout_level'),
+                'percent_b': structure.get('percent_b'), 'rsi': opp['rsi'],
+                'momentum': opp['momentum'], 'relative_strength': opp.get('relative_strength'),
+                'iv_percentile': opp.get('iv_percentile'),
+                'trend_filter': trend, 'trend_filter_mode': self.criteria.entry_trend_filter,
+                'put_gate_ok': gate_ok, 'put_gate_mode': self.criteria.put_market_gate,
+                'ordered': bool(outcome.get('ordered')),
+                'outcome': outcome.get('reason') or ('not reached' if overall_rank else 'top pick'),
+            })
+        for r in scan['rejected']:
+            lines.append({
+                **base, 'kind': 'rejected', 'symbol': r['symbol'],
+                'reject': r.get('reject'), 'reason': r.get('error'),
+                'regime': (r.get('structure') or {}).get('regime'),
+                'trend_filter': r.get('trend'),
+            })
+        lines.append({**base, 'kind': 'scan_summary', 'counts': scan['counts'],
+                      'symbols': scan['symbols'], 'elapsed_seconds': scan['elapsed_seconds'],
+                      'requests': scan.get('requests')})
+        self.decisions_log.write_many(lines)
     
     def create_position(self, opportunity: Dict, position_size: float = 1.0) -> Dict:
         """Create a new options position"""
@@ -776,6 +1297,17 @@ class OptionsBuyStrategy:
             'entry_theta': opportunity['metrics'].get('theta'),
             'entry_gamma': opportunity['metrics'].get('gamma'),
             'entry_vega': opportunity['metrics'].get('vega'),
+            # MAS-7/9: the decision-time quote and the scan it came from, so
+            # slippage can be measured against the mid and the trade traced
+            # back to its decision-log line.
+            'entry_mid': opportunity['metrics'].get('mid_price'),
+            'scan_id': self.scan_id,
+            'config_hash': self.config_hash,
+            'entry_trend': (opportunity.get('trend') or {}).get(opportunity['option']['type']),
+            'entry_spy_below_sma': self.spy_below_sma,
+            'entry_legacy_score': opportunity.get('legacy_score'),
+            'entry_split_score': opportunity.get('split_score'),
+            'entry_breakeven_ratio': opportunity['metrics'].get('breakeven_ratio'),
             # Set from the first live snapshot after the fill, not from the scan:
             # a limit order can fill hours after the quote the scan priced it on.
             'entry_iv': None,
@@ -871,26 +1403,49 @@ class OptionsBuyStrategy:
         There is deliberately no price-based profit exit: winners run until a
         technical or Greek signal says the move is over. The stop loss and the
         time decay exit only guard the downside.
+
+        MAS-17: with technical_exits_enabled / greek_exits_enabled off, those
+        signals are still evaluated but only recorded as shadow exits, once per
+        position and reason, so the decision can be revisited with data.
         """
         stop_loss = position.get('stop_loss')
         if stop_loss is not None and current_price <= stop_loss:
-            return "Stop Loss Hit"
+            return STOP_LOSS_REASON
 
         # Time decay exit (close within 5 days of expiry)
         days_held = (datetime.now() - position['entry_date']).days
         if position['dte'] - days_held <= 5:
             return "Time Decay Exit"
 
-        # Technical exit signals
         technical_exit = self._check_technical_exit_signals(position)
         if technical_exit:
-            return technical_exit
+            if self.criteria.technical_exits_enabled:
+                return technical_exit
+            self._record_shadow_exit(position, technical_exit, current_price, snapshot)
 
         greek_exit = self._check_greek_exit_signals(position, current_price, snapshot or {})
         if greek_exit:
-            return greek_exit
+            if self.criteria.greek_exits_enabled:
+                return greek_exit
+            self._record_shadow_exit(position, greek_exit, current_price, snapshot)
 
         return None
+
+    def _record_shadow_exit(
+        self, position: Dict, reason: str, current_price: float, snapshot: Optional[Dict]
+    ) -> None:
+        shadows = position.setdefault('shadow_exits', [])
+        if any(s.get('reason') == reason for s in shadows):
+            return
+        record = {'time': now_iso(), 'reason': reason, 'price': current_price}
+        shadows.append(record)
+        print(f"  [shadow-exit] {position['id']}: would have exited: {reason} at {current_price}")
+        self.exits_log.write({
+            **record, 'kind': 'shadow_exit', 'position_id': position['id'],
+            'option_symbol': position.get('option_symbol'), 'entry_price': position.get('entry_price'),
+            'config_hash': self.config_hash,
+            'iv': (snapshot or {}).get('impliedVolatility'),
+        })
 
     def _check_greek_exit_signals(
         self, position: Dict, current_price: float, snapshot: Dict
@@ -1000,50 +1555,83 @@ class OptionsBuyStrategy:
             return None
     
     def close_position(self, position_data: Dict) -> bool:
-        """Close a position"""
+        """
+        Close a position.
+
+        current_price is the best exit price known when this is called: the
+        actual fill when the caller has it (MAS-7), otherwise the price the
+        monitor read, flagged with exit_fill_pending so the next monitor run
+        replaces it with the fill.
+        """
         try:
             position = position_data['position']
             current_price = position_data['current_price']
             exit_reason = position_data['exit_reason']
-            
-            # Update position
+
             position['exit_price'] = current_price
             position['exit_date'] = datetime.now()
             position['exit_reason'] = exit_reason
             position['status'] = 'closed'
-            position['final_pnl'] = (
-                (current_price - position['entry_price'])
-                * position['position_size']
-                * OPTION_CONTRACT_MULTIPLIER
-            ) + position.get('realized_pnl', 0.0)
-            
+            for key in ('exit_order_id', 'exit_fill_price', 'exit_mid', 'exit_decision_price',
+                        'exit_order_style'):
+                if key in position_data:
+                    position[key] = position_data[key]
+            position['exit_fill_pending'] = (
+                position.get('exit_order_id') is not None and position.get('exit_fill_price') is None
+            )
+            self._recompute_final_pnl(position)
+
             # Move to closed positions
             self.open_positions.remove(position)
             self.closed_positions.append(position)
-            
+
             print(f"Position closed: {position['id']} - {exit_reason}")
-            print(f"P&L: ${position['final_pnl']:.2f} ({position['final_pnl']/position['max_risk']*100:.1f}%)")
-            
+            if position.get('max_risk'):
+                print(f"P&L: ${position['final_pnl']:.2f} ({position['final_pnl']/position['max_risk']*100:.1f}%)")
+
             return True
-            
+
         except Exception as e:
             print(f"Error closing position: {e}")
             return False
 
+    @staticmethod
+    def _recompute_final_pnl(position: Dict) -> None:
+        exit_price = position.get('exit_fill_price', position.get('exit_price'))
+        if exit_price is None:
+            return
+        position['exit_price'] = exit_price
+        position['final_pnl'] = (
+            (exit_price - position['entry_price'])
+            * position['position_size']
+            * OPTION_CONTRACT_MULTIPLIER
+        ) + position.get('realized_pnl', 0.0)
+        mid = position.get('exit_mid')
+        if position.get('exit_fill_price') is not None and mid:
+            # Positive = cost: sold below the mid.
+            position['exit_slippage'] = round(mid - position['exit_fill_price'], 4)
+
     def save_positions(self, path: str = DEFAULT_POSITIONS_STORE) -> None:
-        """Persist open/closed positions to disk so they survive across separate CLI runs."""
+        """
+        Persist open/closed positions to disk so they survive across separate
+        CLI runs. Written atomically (MAS-6); callers that read-modify-write
+        hold state_lock(path) around the load and the save.
+        """
         def _default(value: Any) -> str:
             if isinstance(value, datetime):
                 return value.isoformat()
             return str(value)
 
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(
-                {"open_positions": self.open_positions, "closed_positions": self.closed_positions},
-                f,
-                indent=2,
-                default=_default,
-            )
+        atomic_write_json(
+            path,
+            {
+                "open_positions": self.open_positions,
+                "closed_positions": self.closed_positions,
+                "unfilled_entries": self.unfilled_entries,
+                "meta": {**self.state_meta, "saved_at": now_iso()},
+            },
+            default=_default,
+        )
 
     def load_positions(self, path: str = DEFAULT_POSITIONS_STORE) -> None:
         """Load previously persisted open/closed positions, if present."""
@@ -1062,6 +1650,8 @@ class OptionsBuyStrategy:
 
         self.open_positions = [_parse_dates(p) for p in data.get("open_positions", [])]
         self.closed_positions = [_parse_dates(p) for p in data.get("closed_positions", [])]
+        self.unfilled_entries = data.get("unfilled_entries", [])
+        self.state_meta = data.get("meta", {}) or {}
 
 if __name__ == '__main__':
     try:

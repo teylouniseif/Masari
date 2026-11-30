@@ -6,3 +6,6 @@
 questrade_credentials.json
 alpaca_credentials.json
 alpaca_sandbox_positions.json
+alerting.json
+*.lock
+logs/
