@@ -248,6 +248,25 @@ it; MAS-24 decides), and entries at the ask (mid-plus is built, off).
   (MAS-20), the range branch (MAS-16), split scoring (MAS-29/30), the earnings filter
   (MAS-31), re-enabling any shadow exit (MAS-17).
 
+#### Open work at go-live (Linear status as of 2026-11-30)
+
+Done in Linear: MAS-5–15, 17–19, 21, 23, 25–32, 34. Canceled: MAS-22 (shadow run,
+skipped by decision). Still open, in the order they become actionable:
+
+| Ticket | Status | Blocked on | Next step | Done when |
+|---|---|---|---|---|
+| **MAS-35** alerting | In Progress | A healthchecks.io account (owner) | Create the check (period 15 min, grace 30 min, Mon–Fri 09:30–16:00 America/New_York, email/SMS); put `{"heartbeat_url": "https://hc-ping.com/<uuid>"}` in `alerting.json`; confirm pings arrive; then comment out the monitor cron line for 45 min in market hours and confirm an alert | A test alert has been received |
+| **MAS-20** 7 vs 21 DTE | In Progress | ~3 weeks of `logs/decisions.jsonl` (≈100 scans) | `python -m backtests.decision_research dte --slippage 0.10` weekly; record n, totals for both arms | A write-up here with sample sizes; any change waits for MAS-24 |
+| **MAS-16** range branch | In Progress | Same, plus enough range-mode top picks to price (≥20) | `python -m backtests.decision_research range` | A keep / re-score / drop recommendation with counts |
+| **MAS-33** score weights | In Progress | Decision log with outcomes, and MAS-24 | `python -m backtests.decision_research weights` after the window | Write-up proposing weights or removals; changes go to the next window |
+| **MAS-24** v6 evaluation | In Progress | 40 closed v6 trades (≈1–4 months) | `python -m backtests.evaluate_v6` weekly for progress; at 40, apply the pass bar above and decide each open question with its own evidence | Each decision appended to this file as a new phase |
+
+Weekly check while the window runs (no changes inside it): `evaluate_v6` for
+progress; `decision_report` on a few scans to confirm the filter and gate decide as
+expected; `grep '\[outage\]\|\[scan-error\]' logs/alpaca_sandbox_cron.log`; the
+`[scan-coverage]` line should show `errors 0` on most scans. A bug found here goes
+in the incident log; a fix that changes any trading decision ends the window.
+
 #### Research results recorded at go-live (no live change from any of them)
 
 - **MAS-15, market gates** (`python -m backtests.backtest_combined --gate-research`,

@@ -512,6 +512,29 @@ What is not live, on purpose: split scoring (logged beside the legacy score),
 mid-plus entries, the earnings filter, a call gate, 21-day minimum DTE. Each is
 decided at the end of the window (MAS-24), with the research scripts in §12.
 
+### How the open questions get decided (MAS-24)
+
+These are the rules for the end of the window, written down before any v6 data
+exists. Apply them as written; if one seems wrong after seeing the data, say so in
+`HISTORY.md` and change it for the *next* window, not this one. Every comparison
+quotes backtest dollars at `--slippage 0.10` or the latest `calibrate_slippage` mean,
+and states n.
+
+| Question | Evidence | Adopt only if |
+|---|---|---|
+| v6 itself | `evaluate_v6`, broker fills | P&L ≥ $0 **and** win rate above break-even (pre-registered). A pass earns another frozen window, not new parameters. |
+| 21-day minimum DTE (MAS-20) | `decision_research dte`: chosen 7–45 DTE pick vs best 21–45 DTE pick of the same stock, same exits | the 21+ arm is better on total **and** on average over ≥ 40 paired scans |
+| Range branch (MAS-16) | `decision_research range`; how often range picks were top and how they priced | drop it if range top picks lose on average over ≥ 20 priced picks; otherwise keep |
+| Split scoring (MAS-29/30) | `decision_research split`: legacy vs split top pick per scan | split beats legacy on total over ≥ 40 scans with both picks priced |
+| Score weights (MAS-33) | `decision_research weights`: correlation of each component with return | a component is only removed or reweighted if its sign is consistent in both halves of the window |
+| Call gate (MAS-15) | `backtest_combined --gate-research` re-run on all trades including v6 | calls below the 50-day keep losing in the v6 trades as well as the 23 historical ones |
+| Shadow exits (MAS-17) | `shadow_exits` on v6 records vs what the position did next | an exit returns only if its would-have-exited price beat the actual exit on ≥ 60% of ≥ 15 cases |
+| 2× profit target | `backtest_exits` target_2x vs live_now on v6 trades | beats live_now at realistic slippage on the v6 trades, not only on history |
+| Earnings filter (MAS-31) | `earnings_hypothesis` | trades held through a report lose clearly more over ≥ 15 such trades (4 so far) |
+
+At most **two** of these change per window, so the next window can attribute its
+result. Pick the two with the largest n.
+
 ## 12. Backtests, research and alerting
 
 All read-only (GET requests only).
